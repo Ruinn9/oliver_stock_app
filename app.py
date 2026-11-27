@@ -2109,148 +2109,203 @@ with tab_mc:
     st.subheader("Monte Carlo: možné scenáre, nie predpoveď")
     feature_hero(
         "Čo sa mohlo stať, ak by sa minulé výnosy zopakovali v inom poradí",
-        "Simulácia opakovane náhodne vyberá historické denné výnosy a skladá z nich veľa možných ciest hodnoty. "
-        "Výsledok ukazuje rozpätie možností na základe minulosti, nie to, čo sa stane."
+        "Simulácia náhodne skladá historické denné výnosy do veľa možných ciest hodnoty. "
+        "Výsledok ukazuje rozpätie možností podľa minulosti, nie to, čo sa stane. Čím dlhší horizont, tým širšie rozpätie."
     )
 
-    m1, m2 = st.columns(2)
+    m1, m2, m3 = st.columns(3)
     with m1:
-        mc_days = st.slider("Simulačný horizont (obchodné dni)", 21, 756, 252, 21)
+        mc_days = int(st.number_input(
+            "Horizont (obchodné dni)", min_value=5, max_value=10000, value=252, step=21, key="mc_days",
+            help="252 ≈ 1 rok, 756 ≈ 3 roky, 1260 ≈ 5 rokov, 2520 ≈ 10 rokov. Ľubovoľné číslo od 5 do 10 000.",
+        ))
     with m2:
-        mc_sims = st.select_slider("Počet simulácií", options=[250, 500, 1000, 2000, 4000], value=1000)
+        mc_sims = int(st.number_input(
+            "Počet simulácií", min_value=100, max_value=50000, value=5000, step=500, key="mc_sims",
+            help="Viac simulácií znamená stabilnejšie percentily, ale dlhší výpočet.",
+        ))
+    with m3:
+        mc_plot_paths = int(st.select_slider(
+            "Zobrazených ciest v grafe", options=[50, 100, 200, 400], value=100, key="mc_plot_paths",
+        ))
+
+    CHUNK_ELEMENTS = 2_000_000   # najviac dní × simulácií v jednom bloku (ochrana pamäte)
+    BAND_SIMS_MAX = 1000         # pre pásmo a medián v grafe sa berie najviac toľko ciest
+    TICKER_SIMS_MAX = 5000       # pre každý titul v tabuľke
+
+    def simulate_finals(sample: np.ndarray, days: int, sims: int, gen: np.random.Generator, start: float) -> np.ndarray:
+        """Koncové hodnoty simulácií. Počíta po blokoch, aby sa nevyčerpala pamäť."""
+        rows = max(1, CHUNK_ELEMENTS // days)
+        finals = np.empty(sims, dtype=float)
+        done = 0
+        while done < sims:
+            n = min(rows, sims - done)
+            draws = gen.choice(sample, size=(days, n), replace=True)
+            finals[done:done + n] = start * np.prod(1.0 + draws, axis=0)
+            done += n
+        return finals
+
+    def simulate_paths(sample: np.ndarray, days: int, sims: int, gen: np.random.Generator, start: float) -> np.ndarray:
+        """Celé cesty hodnoty (len pre malý počet simulácií, na kreslenie grafu)."""
+        draws = gen.choice(sample, size=(days, sims), replace=True)
+        return start * np.cumprod(1.0 + draws, axis=0)
+
+    def summarize(finals: np.ndarray, days: int, start: float) -> dict[str, float]:
+        p05, p50, p95 = np.percentile(finals, [5, 50, 95])
+        tail = finals[finals <= p05]
+        years = days / 252
+        ann = (p50 / start) ** (1 / years) - 1 if p50 > 0 and years > 0 else np.nan
+        return {
+            "p05": float(p05), "p50": float(p50), "p95": float(p95),
+            "mean": float(finals.mean()),
+            "loss": float(np.mean(finals < start) * 100),
+            "double": float(np.mean(finals >= 2 * start) * 100),
+            "cvar": float(tail.mean()) if tail.size else float(p05),
+            "ann": float(ann * 100) if np.isfinite(ann) else np.nan,
+        }
 
     sp500_ticker = "SPY" if "SPY" in prices_all.columns else ("^GSPC" if "^GSPC" in prices_all.columns else None)
     sp500_returns = (prices_all[sp500_ticker].pct_change(fill_method=None).dropna()
                      if sp500_ticker else pd.Series(dtype=float))
-    rng = np.random.default_rng(2026)
+    gen = np.random.default_rng(2026)
     historical = portfolio_returns.replace([np.inf, -np.inf], np.nan).dropna().to_numpy(dtype=float)
     historical = historical[np.isfinite(historical) & (historical > -1)]
     sp500_historical = sp500_returns.replace([np.inf, -np.inf], np.nan).dropna().to_numpy(dtype=float)
     sp500_historical = sp500_historical[np.isfinite(sp500_historical) & (sp500_historical > -1)]
 
-    if len(historical) >= 20:
-        sampled = rng.choice(historical, size=(mc_days, mc_sims), replace=True)
-        simulated_paths = capital * np.cumprod(1 + sampled, axis=0)
-        final_values = simulated_paths[-1, :]
-        x_days = np.arange(1, mc_days + 1)
-        low_band = np.percentile(simulated_paths, 5, axis=1)
-        high_band = np.percentile(simulated_paths, 95, axis=1)
-        median_path = np.median(simulated_paths, axis=1)
-
-        st.markdown("#### Portfólio: rozpätie scenárov")
-        fig = go.Figure()
-        fig.add_trace(go.Scatter(x=x_days, y=high_band, mode="lines", line=dict(width=0), showlegend=False, name="95. percentil portfólia"))
-        fig.add_trace(go.Scatter(x=x_days, y=low_band, mode="lines", line=dict(width=0), fill="tonexty",
-                                 fillcolor="rgba(140,168,255,.18)", name="Portfólio · rozpätie 5.–95. percentil"))
-        for j in range(min(60, mc_sims)):
-            fig.add_trace(go.Scatter(x=x_days, y=simulated_paths[:, j], mode="lines", line=dict(color="rgba(84,225,193,.14)", width=1), showlegend=False))
-        fig.add_trace(go.Scatter(x=x_days, y=median_path, mode="lines", line=dict(color=ACCENT, width=3), name="Portfólio · medián"))
-
-        sp500_final_values = np.array([])
-        sp500_median_path = None
-        if len(sp500_historical) >= 20:
-            sp500_sampled = rng.choice(sp500_historical, size=(mc_days, mc_sims), replace=True)
-            sp500_paths = capital * np.cumprod(1 + sp500_sampled, axis=0)
-            sp500_final_values = sp500_paths[-1, :]
-            sp500_median_path = np.median(sp500_paths, axis=1)
-            fig.add_trace(go.Scatter(x=x_days, y=sp500_median_path, mode="lines",
-                                     line=dict(color=GOLD, width=3, dash="dash"), name=f"S&P 500 · medián ({sp500_ticker})"))
-        else:
-            st.warning("S&P 500 benchmark nemá dosť historických výnosov na simuláciu.")
-
-        fig.update_layout(title=f"Monte Carlo porovnanie · {mc_sims:,} ciest · {mc_days} obchodných dní",
-                          xaxis_title="Obchodný deň", yaxis_title=f"Modelová hodnota ({base})")
-        st.plotly_chart(make_plotly_dark(fig, 460), use_container_width=True)
-        chart_note("Tieňovaná oblasť je rozpätie 5.–95. percentilu simulácií, čiara je medián. Ukazuje, čo sa v minulých scenároch dialo, nie čo sa stane.")
-        st.caption(f"Každý model začína rovnakým kapitálom {capital:,.2f} {base_sym}. S&P 500 je reprezentovaný {sp500_ticker or 'nedostupným benchmarkom'}.")
-
-        q05, q50, q95 = np.percentile(final_values, [5, 50, 95])
-        if len(sp500_final_values):
-            sp_q50 = float(np.percentile(sp500_final_values, 50))
-            diff_q50 = q50 - sp_q50
-            qcols = st.columns(5)
-            with qcols[0]:
-                kpi_card("Portfólio · 5. percentil", f"{q05:,.2f} {base_sym}", fmt_pct_signed((q05 / capital - 1) * 100), tone_for_sign(q05 - capital))
-            with qcols[1]:
-                kpi_card("Portfólio · medián", f"{q50:,.2f} {base_sym}", fmt_pct_signed((q50 / capital - 1) * 100), tone_for_sign(q50 - capital))
-            with qcols[2]:
-                kpi_card("S&P 500 · medián", f"{sp_q50:,.2f} {base_sym}", fmt_pct_signed((sp_q50 / capital - 1) * 100), tone_for_sign(sp_q50 - capital))
-            with qcols[3]:
-                kpi_card("Rozdiel mediánov", f"{diff_q50:+,.2f} {base_sym}", "Portfólio mínus S&P 500", tone_for_sign(diff_q50))
-            with qcols[4]:
-                kpi_card("Portfólio · 95. percentil", f"{q95:,.2f} {base_sym}", fmt_pct_signed((q95 / capital - 1) * 100), tone_for_sign(q95 - capital))
-        else:
-            qcols = st.columns(3)
-            with qcols[0]:
-                kpi_card("Slabší scenár · 5. percentil", f"{q05:,.2f} {base_sym}", fmt_pct_signed((q05 / capital - 1) * 100), tone_for_sign(q05 - capital))
-            with qcols[1]:
-                kpi_card("Medián simulácií", f"{q50:,.2f} {base_sym}", fmt_pct_signed((q50 / capital - 1) * 100), tone_for_sign(q50 - capital))
-            with qcols[2]:
-                kpi_card("Silnejší scenár · 95. percentil", f"{q95:,.2f} {base_sym}", fmt_pct_signed((q95 / capital - 1) * 100), tone_for_sign(q95 - capital))
-
-        st.markdown("#### Medián každej vybranej akcie oproti S&P 500")
-        st.caption("Každá čiara samostatne modeluje investíciu celého zadaného kapitálu do jednej akcie. Nejde o vážené portfólio.")
-        compare_mc_tickers = st.multiselect(
-            "Akcie zahrnuté do porovnania",
-            options=valid_tickers,
-            default=valid_tickers,
-            key="mc_compare_tickers",
-            help="Predvolene sú zahrnuté všetky načítané akcie a ETF. Odznačením zúžiš graf, ak je príliš hustý.",
-        )
-        fig_compare = go.Figure()
-        summary_rows: list[dict[str, Any]] = []
-        if len(sp500_historical) >= 20:
-            summary_rows.append({
-                "Ticker": "S&P 500",
-                f"Medián hodnoty ({base})": float(np.percentile(sp500_final_values, 50)) if len(sp500_final_values) else np.nan,
-                "Medián výnosu (%)": (float(np.percentile(sp500_final_values, 50)) / capital - 1) * 100 if len(sp500_final_values) else np.nan,
-                f"5. percentil ({base})": float(np.percentile(sp500_final_values, 5)) if len(sp500_final_values) else np.nan,
-                f"95. percentil ({base})": float(np.percentile(sp500_final_values, 95)) if len(sp500_final_values) else np.nan,
-                "Simulácie končiace stratou (%)": float(np.mean(sp500_final_values < capital) * 100) if len(sp500_final_values) else np.nan,
-            })
-            fig_compare.add_trace(go.Scatter(x=x_days, y=sp500_median_path, mode="lines",
-                                             line=dict(color=GOLD, width=3.5, dash="dash"), name=f"S&P 500 ({sp500_ticker})"))
-
-        palette = [ACCENT, ACCENT_2, "#FF9E80", "#DDA0DD", "#69D2E7", "#C3E88D", "#FF8FAB", "#B8C0FF", "#F4A261"]
-        for idx, ticker in enumerate(compare_mc_tickers):
-            if ticker not in prices_all.columns:
-                continue
-            ticker_returns = prices_all[ticker].pct_change(fill_method=None).dropna().to_numpy(dtype=float)
-            ticker_returns = ticker_returns[np.isfinite(ticker_returns) & (ticker_returns > -1)]
-            if len(ticker_returns) < 20:
-                continue
-            ticker_sampled = rng.choice(ticker_returns, size=(mc_days, mc_sims), replace=True)
-            ticker_paths = capital * np.cumprod(1 + ticker_sampled, axis=0)
-            ticker_median = np.median(ticker_paths, axis=1)
-            ticker_final = ticker_paths[-1, :]
-            fig_compare.add_trace(go.Scatter(x=x_days, y=ticker_median, mode="lines",
-                                             line=dict(color=palette[idx % len(palette)], width=1.8), name=ticker))
-            summary_rows.append({
-                "Ticker": ticker,
-                f"Medián hodnoty ({base})": float(np.percentile(ticker_final, 50)),
-                "Medián výnosu (%)": (float(np.percentile(ticker_final, 50)) / capital - 1) * 100,
-                f"5. percentil ({base})": float(np.percentile(ticker_final, 5)),
-                f"95. percentil ({base})": float(np.percentile(ticker_final, 95)),
-                "Simulácie končiace stratou (%)": float(np.mean(ticker_final < capital) * 100),
-            })
-        fig_compare.update_layout(title="Mediánová cesta: jednotlivé tickery vs. S&P 500",
-                                  xaxis_title="Obchodný deň", yaxis_title=f"Modelová hodnota ({base})")
-        st.plotly_chart(make_plotly_dark(fig_compare, 500), use_container_width=True)
-        chart_note("Každá čiara ukazuje medián scenárov pre jednu akciu, zlatá prerušovaná čiara je S&P 500. Porovnanie vychádza z minulých výnosov, takže nezachytáva budúce zmeny trhu.")
-        if summary_rows:
-            summary_df = pd.DataFrame(summary_rows).sort_values("Medián výnosu (%)", ascending=False, na_position="last")
-            st.markdown("#### Porovnávacia tabuľka výsledkov")
-            st.dataframe(summary_df.style.format({
-                f"Medián hodnoty ({base})": "{:,.2f}", "Medián výnosu (%)": "{:+.2f}%",
-                f"5. percentil ({base})": "{:,.2f}", f"95. percentil ({base})": "{:,.2f}",
-                "Simulácie končiace stratou (%)": "{:.2f}%",
-            }, na_rep="—"), use_container_width=True, hide_index=True)
-            st.download_button("⬇ Stiahnuť Monte Carlo porovnanie do CSV",
-                               data=summary_df.to_csv(index=False).encode("utf-8-sig"),
-                               file_name="oliver_leso_monte_carlo_comparison.csv", mime="text/csv")
-        info_box("<b>Ako interpretovať:</b> Medián je prostredná hodnota nasimulovaných scenárov, nie predpoveď. S&P 500 slúži ako porovnávací benchmark. Individuálne akcie sú simulované samostatne, takže druhý graf neuchováva historické korelácie medzi akciami. Model nezachytáva spoľahlivo zmenu trhového režimu, budúce nečakané udalosti, poplatky, dane ani menové konverzie.", kind="warning")
-    else:
+    if len(historical) < 20:
         st.warning("Na Monte Carlo simuláciu je potrebných aspoň 20 dostupných historických denných výnosov portfólia.")
+    else:
+        if mc_days * mc_sims > 30_000_000:
+            info_box("<b>Výpočet môže chvíľu trvať:</b> Kombinácia dlhého horizontu a veľa simulácií je náročná. Ak je to pomalé, zníž počet simulácií alebo horizont.")
+
+        with st.spinner(f"Počítam {mc_sims:,} simulácií na {mc_days} obchodných dní…"):
+            finals_port = simulate_finals(historical, mc_days, mc_sims, gen, capital)
+            s_port = summarize(finals_port, mc_days, capital)
+            s_sp = None
+            if len(sp500_historical) >= 20:
+                finals_sp = simulate_finals(sp500_historical, mc_days, mc_sims, gen, capital)
+                s_sp = summarize(finals_sp, mc_days, capital)
+
+        st.markdown("#### Výsledok portfólia")
+        k1, k2, k3, k4 = st.columns(4)
+        with k1:
+            kpi_card("Medián koncovej hodnoty", f"{s_port['p50']:,.2f} {base_sym}",
+                     fmt_pct_signed((s_port["p50"] / capital - 1) * 100), tone_for_sign(s_port["p50"] - capital))
+        with k2:
+            kpi_card("Slabší scenár · 5. %", f"{s_port['p05']:,.2f} {base_sym}",
+                     fmt_pct_signed((s_port["p05"] / capital - 1) * 100), tone_for_sign(s_port["p05"] - capital))
+        with k3:
+            kpi_card("Silnejší scenár · 95. %", f"{s_port['p95']:,.2f} {base_sym}",
+                     fmt_pct_signed((s_port["p95"] / capital - 1) * 100), tone_for_sign(s_port["p95"] - capital))
+        with k4:
+            kpi_card("Pravdepodobnosť straty", f"{s_port['loss']:.1f} %",
+                     f"Koncová hodnota pod {capital:,.0f} {base_sym}",
+                     "down" if s_port["loss"] > 50 else "neutral")
+
+        k5, k6, k7, k8 = st.columns(4)
+        with k5:
+            kpi_card("Priemer simulácií", f"{s_port['mean']:,.2f} {base_sym}",
+                     "Aritmetický priemer koncových hodnôt", tone_for_sign(s_port["mean"] - capital))
+        with k6:
+            kpi_card("Pravdepodobnosť zdvojnásobenia", f"{s_port['double']:.1f} %",
+                     f"Koncová hodnota aspoň {2 * capital:,.0f} {base_sym}", "neutral")
+        with k7:
+            kpi_card("Priemer najhorších 5 %", f"{s_port['cvar']:,.2f} {base_sym}",
+                     "Priemerná hodnota v najhoršom repe", "down")
+        with k8:
+            kpi_card("Ročný ekvivalent mediánu", fmt_pct_signed(s_port["ann"]),
+                     f"Zložený ročný výnos pri {mc_days} dňoch", tone_for_sign(s_port["ann"]))
+
+        fig_h = px.histogram(x=finals_port, nbins=60, title=f"Rozdelenie koncových hodnôt · {mc_sims:,} simulácií")
+        fig_h.update_traces(marker_color=ACCENT, opacity=0.85)
+        fig_h.add_vline(x=capital, line_dash="dash", line_color=GOLD, annotation_text="Vstup")
+        fig_h.update_layout(xaxis_title=f"Koncová hodnota ({base})", yaxis_title="Počet simulácií", showlegend=False)
+        st.plotly_chart(make_plotly_dark(fig_h, 380), use_container_width=True)
+        chart_note("Každý stĺpec ukazuje, koľko simulácií skončilo v danom pásme hodnoty. Zlatá čiara je vstupný kapitál. Stĺpce vľavo od nej sú straty.")
+
+        st.markdown("#### Cesty hodnoty v čase")
+        band_sims = min(mc_sims, BAND_SIMS_MAX)
+        band_paths = simulate_paths(historical, mc_days, band_sims, gen, capital)
+        x_days = np.arange(1, mc_days + 1)
+        low_band = np.percentile(band_paths, 5, axis=1)
+        high_band = np.percentile(band_paths, 95, axis=1)
+        median_path = np.median(band_paths, axis=1)
+
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=x_days, y=high_band, mode="lines", line=dict(width=0),
+                                 showlegend=False, hoverinfo="skip"))
+        fig.add_trace(go.Scatter(x=x_days, y=low_band, mode="lines", line=dict(width=0), fill="tonexty",
+                                 fillcolor="rgba(140,168,255,.18)", name="Pásmo 5.–95. percentil"))
+        for j in range(min(mc_plot_paths, band_sims)):
+            fig.add_trace(go.Scatter(x=x_days, y=band_paths[:, j], mode="lines",
+                                     line=dict(color="rgba(84,225,193,.14)", width=1),
+                                     showlegend=False, hoverinfo="skip"))
+        fig.add_trace(go.Scatter(x=x_days, y=median_path, mode="lines",
+                                 line=dict(color=ACCENT, width=3), name="Portfólio · medián"))
+        if sp500_ticker and len(sp500_historical) >= 20:
+            sp_paths = simulate_paths(sp500_historical, mc_days, band_sims, gen, capital)
+            fig.add_trace(go.Scatter(x=x_days, y=np.median(sp_paths, axis=1), mode="lines",
+                                     line=dict(color=GOLD, width=3, dash="dash"),
+                                     name=f"S&P 500 · medián ({sp500_ticker})"))
+        fig.update_layout(title=f"Cesty hodnoty · {band_sims:,} ciest na pásmo · {mc_days} obchodných dní",
+                          xaxis_title="Obchodný deň", yaxis_title=f"Modelová hodnota ({base})")
+        st.plotly_chart(make_plotly_dark(fig, 480), use_container_width=True)
+        chart_note(f"Pásmo a medián sú počítané z {band_sims:,} ciest, koncové hodnoty a tabuľky z {mc_sims:,} simulácií. Zobrazených ciest je {min(mc_plot_paths, band_sims)}.")
+
+        st.markdown("#### Tituly oproti S&P 500")
+        compare_mc_tickers = st.multiselect(
+            "Tituly na porovnanie",
+            options=valid_tickers,
+            default=valid_tickers[:6],
+            key="mc_compare_tickers",
+            help="Predvolene prvých 6 titulov. Každý titul má najviac 5 000 simulácií, aby výpočet ostal rýchly.",
+        )
+
+        ticker_sims = min(mc_sims, TICKER_SIMS_MAX)
+        series_list: list[tuple[str, np.ndarray]] = []
+        if len(sp500_historical) >= 20:
+            series_list.append(("S&P 500", sp500_historical))
+        for t in compare_mc_tickers:
+            if t not in prices_all.columns:
+                continue
+            r = prices_all[t].pct_change(fill_method=None).replace([np.inf, -np.inf], np.nan).dropna().to_numpy(dtype=float)
+            r = r[np.isfinite(r) & (r > -1)]
+            if len(r) >= 20:
+                series_list.append((t, r))
+
+        med_col = f"Medián ({base})"
+        p05_col = f"5. % ({base})"
+        p95_col = f"95. % ({base})"
+        rows_tbl = []
+        for name, sample in series_list:
+            s = summarize(simulate_finals(sample, mc_days, ticker_sims, gen, capital), mc_days, capital)
+            rows_tbl.append({
+                "Ticker": name,
+                med_col: s["p50"],
+                p05_col: s["p05"],
+                p95_col: s["p95"],
+                "Medián ročne (%)": s["ann"],
+                "Pravdep. straty (%)": s["loss"],
+            })
+
+        if rows_tbl:
+            tbl = pd.DataFrame(rows_tbl).sort_values("Medián ročne (%)", ascending=False, na_position="last")
+            st.dataframe(tbl.style.format({
+                med_col: "{:,.2f}", p05_col: "{:,.2f}", p95_col: "{:,.2f}",
+                "Medián ročne (%)": "{:+.2f}%", "Pravdep. straty (%)": "{:.1f}%",
+            }, na_rep="—"), use_container_width=True, hide_index=True)
+            st.download_button("⬇ Stiahnuť tabuľku do CSV", data=tbl.to_csv(index=False).encode("utf-8-sig"),
+                               file_name="oliver_leso_monte_carlo_tituly.csv", mime="text/csv")
+
+            bar = px.bar(tbl, x="Ticker", y="Pravdep. straty (%)", title="Pravdepodobnosť straty podľa titulu")
+            bar.update_traces(marker_color=RED)
+            st.plotly_chart(make_plotly_dark(bar, 320), use_container_width=True)
+            chart_note(f"Každý titul má {ticker_sims:,} simulácií. Stĺpec ukazuje, ako často by sa pri zvolenom horizonte kapitál nevrátil na vstupnú hodnotu.")
+        else:
+            st.info("Vyber aspoň jeden titul s dostatkom dát.")
+
+        info_box("<b>Ako interpretovať:</b> Medián je prostredná hodnota scenárov, nie predpoveď. S&P 500 slúži ako porovnávací benchmark. Každý titul sa simuluje samostatne, takže korelácie medzi nimi sa nezachovávajú. Model nezachytáva zmenu trhového režimu, budúce nečakané udalosti, poplatky, dane ani menové konverzie.", kind="warning")
 
 # -----------------------------------------------------------------------------
 # TAB: Sezónnosť
