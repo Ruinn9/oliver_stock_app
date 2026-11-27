@@ -2106,63 +2106,123 @@ with tab_quant:
 # -----------------------------------------------------------------------------
 with tab_mc:
     st.markdown("<div class='section-kicker'>Scenario simulation</div>", unsafe_allow_html=True)
-    st.subheader("Monte Carlo: možné scenáre, nie predpoveď")
+    st.subheader("Monte Carlo: možné scenáre s výbermi")
     feature_hero(
         "Čo sa mohlo stať, ak by sa minulé výnosy zopakovali v inom poradí",
-        "Simulácia náhodne skladá historické denné výnosy do veľa možných ciest hodnoty. "
-        "Výsledok ukazuje rozpätie možností podľa minulosti, nie to, čo sa stane. Čím dlhší horizont, tým širšie rozpätie."
+        "Simulácia náhodne skladá historické denné výnosy do veľa možných ciest hodnoty. Do každej cesty zarátava "
+        "tvoje plánované výbery. Výsledok ukazuje rozpätie možností podľa minulosti, nie to, čo sa stane."
     )
 
     m1, m2, m3 = st.columns(3)
     with m1:
         mc_days = int(st.number_input(
-            "Horizont (obchodné dni)", min_value=5, max_value=10000, value=252, step=21, key="mc_days",
-            help="252 ≈ 1 rok, 756 ≈ 3 roky, 1260 ≈ 5 rokov, 2520 ≈ 10 rokov. Ľubovoľné číslo od 5 do 10 000.",
+            "Horizont (obchodné dni)", min_value=5, max_value=10000, value=3780, step=252, key="mc_days",
+            help="252 dní ≈ 1 rok. 3780 ≈ 15 rokov.",
         ))
     with m2:
         mc_sims = int(st.number_input(
             "Počet simulácií", min_value=100, max_value=50000, value=5000, step=500, key="mc_sims",
-            help="Viac simulácií znamená stabilnejšie percentily, ale dlhší výpočet.",
+            help="Viac simulácií znamená stabilnejšie výsledky, ale dlhší výpočet.",
         ))
     with m3:
         mc_plot_paths = int(st.select_slider(
             "Zobrazených ciest v grafe", options=[50, 100, 200, 400], value=100, key="mc_plot_paths",
         ))
 
-    CHUNK_ELEMENTS = 2_000_000   # najviac dní × simulácií v jednom bloku (ochrana pamäte)
-    BAND_SIMS_MAX = 1000         # pre pásmo a medián v grafe sa berie najviac toľko ciest
-    TICKER_SIMS_MAX = 5000       # pre každý titul v tabuľke
+    st.markdown("#### Plán výberov")
+    info_box(
+        "Zadaj rok a sumu. Výber sa odčíta na konci daného roku (252. obchodný deň). "
+        "Viac výberov v jednom roku pridáš ako ďalší riadok s rovnakým rokom, sčítajú sa. "
+        "Sumu môžeš zadať v EUR, USD alebo CZK, prepočíta sa kurzom z Yahoo Finance. "
+        "Ak hodnota portfólia klesne na nulu, simulácia sa považuje za vyčerpanú."
+    )
+    default_sched = pd.DataFrame({
+        "Rok": [12, 14, 15],
+        "Suma": [2_000_000.0, 2_000_000.0, 8_000_000.0],
+        "Mena": ["CZK", "CZK", "CZK"],
+    })
+    sched_df = st.data_editor(
+        default_sched,
+        num_rows="dynamic",
+        use_container_width=True,
+        key="mc_schedule",
+        column_config={
+            "Rok": st.column_config.NumberColumn("Rok", min_value=1, max_value=400, step=1),
+            "Suma": st.column_config.NumberColumn("Suma", min_value=0.0, step=10000.0, format="%.2f"),
+            "Mena": st.column_config.SelectboxColumn("Mena", options=["EUR", "USD", "CZK"], required=True),
+        },
+    )
 
-    def simulate_finals(sample: np.ndarray, days: int, sims: int, gen: np.random.Generator, start: float) -> np.ndarray:
-        """Koncové hodnoty simulácií. Počíta po blokoch, aby sa nevyčerpala pamäť."""
-        rows = max(1, CHUNK_ELEMENTS // days)
+    rate_cache: dict[str, float | None] = {}
+
+    def to_base(ccy: str, amount: float) -> float | None:
+        """Prepočíta sumu z meny ccy do základnej meny. Vráti None, ak kurz nie je dostupný."""
+        if ccy == base:
+            return amount
+        if ccy not in rate_cache:
+            rate_series = load_fx_series(ccy, base, "1y")
+            rate_cache[ccy] = float(rate_series.iloc[-1]) if rate_series is not None and len(rate_series) else None
+        rate = rate_cache[ccy]
+        return amount * rate if rate else None
+
+    sched: dict[int, float] = {}
+    sched_warnings: list[str] = []
+    for _, row in sched_df.dropna(subset=["Rok", "Suma"]).iterrows():
+        year = int(row["Rok"])
+        amount = float(row["Suma"])
+        ccy = str(row["Mena"]) if pd.notna(row["Mena"]) else base
+        if year < 1 or amount <= 0:
+            continue
+        day = year * 252
+        if day > mc_days:
+            sched_warnings.append(f"Rok {year} je mimo horizontu {mc_days} dní, výber sa nezarátal.")
+            continue
+        value_base = to_base(ccy, amount)
+        if value_base is None:
+            sched_warnings.append(f"Kurz {ccy}/{base} sa nepodarilo načítať, výber v roku {year} sa nezarátal.")
+            continue
+        sched[day] = sched.get(day, 0.0) + value_base
+
+    for msg in sched_warnings:
+        st.warning(msg)
+    total_withdrawn = float(sum(sched.values()))
+    st.caption(f"Naplánované výbery spolu: {total_withdrawn:,.2f} {base_sym} v {len(sched)} rokoch.")
+
+    def sim_wd(sample: np.ndarray, days: int, sims: int, gen: np.random.Generator,
+               start: float, schedule: dict[int, float]) -> tuple[np.ndarray, np.ndarray]:
+        """Koncové hodnoty a príznak vyčerpania. Počíta po častiach, aby sa nevyčerpala pamäť."""
         finals = np.empty(sims, dtype=float)
+        ruin = np.zeros(sims, dtype=bool)
         done = 0
         while done < sims:
-            n = min(rows, sims - done)
-            draws = gen.choice(sample, size=(days, n), replace=True)
-            finals[done:done + n] = start * np.prod(1.0 + draws, axis=0)
+            n = min(2000, sims - done)
+            val = np.full(n, start, dtype=float)
+            rn = np.zeros(n, dtype=bool)
+            for d in range(1, days + 1):
+                val = val * (1.0 + gen.choice(sample, size=n))
+                amt = schedule.get(d)
+                if amt:
+                    val = val - amt
+                rn |= val <= 0
+                np.maximum(val, 0.0, out=val)
+            finals[done:done + n] = val
+            ruin[done:done + n] = rn
             done += n
-        return finals
+        return finals, ruin
 
-    def simulate_paths(sample: np.ndarray, days: int, sims: int, gen: np.random.Generator, start: float) -> np.ndarray:
-        """Celé cesty hodnoty (len pre malý počet simulácií, na kreslenie grafu)."""
-        draws = gen.choice(sample, size=(days, sims), replace=True)
-        return start * np.cumprod(1.0 + draws, axis=0)
-
-    def summarize(finals: np.ndarray, days: int, start: float) -> dict[str, float]:
-        p05, p50, p95 = np.percentile(finals, [5, 50, 95])
-        tail = finals[finals <= p05]
-        years = days / 252
-        ann = (p50 / start) ** (1 / years) - 1 if p50 > 0 and years > 0 else np.nan
-        return {
-            "p05": float(p05), "p50": float(p50), "p95": float(p95),
-            "mean": float(finals.mean()),
-            "loss": float(np.mean(finals < start) * 100),
-            "double": float(np.mean(finals >= 2 * start) * 100),
-            "cvar": float(tail.mean()) if tail.size else float(p05),
-            "ann": float(ann * 100) if np.isfinite(ann) else np.nan,
-        }
+    def sim_paths_wd(sample: np.ndarray, days: int, sims: int, gen: np.random.Generator,
+                     start: float, schedule: dict[int, float]) -> np.ndarray:
+        """Celé cesty hodnoty s výbermi (len pre menší počet simulácií, na kreslenie grafu)."""
+        paths = np.empty((days, sims), dtype=float)
+        val = np.full(sims, start, dtype=float)
+        for d in range(1, days + 1):
+            val = val * (1.0 + gen.choice(sample, size=sims))
+            amt = schedule.get(d)
+            if amt:
+                val = val - amt
+            np.maximum(val, 0.0, out=val)
+            paths[d - 1] = val
+        return paths
 
     sp500_ticker = "SPY" if "SPY" in prices_all.columns else ("^GSPC" if "^GSPC" in prices_all.columns else None)
     sp500_returns = (prices_all[sp500_ticker].pct_change(fill_method=None).dropna()
@@ -2177,60 +2237,59 @@ with tab_mc:
         st.warning("Na Monte Carlo simuláciu je potrebných aspoň 20 dostupných historických denných výnosov portfólia.")
     else:
         if mc_days * mc_sims > 30_000_000:
-            info_box("<b>Výpočet môže chvíľu trvať:</b> Kombinácia dlhého horizontu a veľa simulácií je náročná. Ak je to pomalé, zníž počet simulácií alebo horizont.")
+            info_box("<b>Výpočet môže chvíľu trvať:</b> Dlhý horizont a veľa simulácií je náročné. Ak je to pomalé, zníž počet simulácií alebo horizont.")
 
         with st.spinner(f"Počítam {mc_sims:,} simulácií na {mc_days} obchodných dní…"):
-            finals_port = simulate_finals(historical, mc_days, mc_sims, gen, capital)
-            s_port = summarize(finals_port, mc_days, capital)
-            s_sp = None
-            if len(sp500_historical) >= 20:
-                finals_sp = simulate_finals(sp500_historical, mc_days, mc_sims, gen, capital)
-                s_sp = summarize(finals_sp, mc_days, capital)
+            finals_port, ruin_port = sim_wd(historical, mc_days, mc_sims, gen, capital, sched)
+
+        p05, p50, p95 = np.percentile(finals_port, [5, 50, 95])
+        ruin_pct = float(np.mean(ruin_port) * 100)
+        loss_pct = float(np.mean(finals_port < capital) * 100)
 
         st.markdown("#### Výsledok portfólia")
         k1, k2, k3, k4 = st.columns(4)
         with k1:
-            kpi_card("Medián koncovej hodnoty", f"{s_port['p50']:,.2f} {base_sym}",
-                     fmt_pct_signed((s_port["p50"] / capital - 1) * 100), tone_for_sign(s_port["p50"] - capital))
+            kpi_card("Medián koncovej hodnoty", f"{p50:,.2f} {base_sym}",
+                     fmt_pct_signed((p50 / capital - 1) * 100), tone_for_sign(p50 - capital))
         with k2:
-            kpi_card("Slabší scenár · 5. %", f"{s_port['p05']:,.2f} {base_sym}",
-                     fmt_pct_signed((s_port["p05"] / capital - 1) * 100), tone_for_sign(s_port["p05"] - capital))
+            kpi_card("Slabší scenár · 5. %", f"{p05:,.2f} {base_sym}",
+                     fmt_pct_signed((p05 / capital - 1) * 100), tone_for_sign(p05 - capital))
         with k3:
-            kpi_card("Silnejší scenár · 95. %", f"{s_port['p95']:,.2f} {base_sym}",
-                     fmt_pct_signed((s_port["p95"] / capital - 1) * 100), tone_for_sign(s_port["p95"] - capital))
+            kpi_card("Silnejší scenár · 95. %", f"{p95:,.2f} {base_sym}",
+                     fmt_pct_signed((p95 / capital - 1) * 100), tone_for_sign(p95 - capital))
         with k4:
-            kpi_card("Pravdepodobnosť straty", f"{s_port['loss']:.1f} %",
-                     f"Koncová hodnota pod {capital:,.0f} {base_sym}",
-                     "down" if s_port["loss"] > 50 else "neutral")
+            kpi_card("Pravdepodobnosť vyčerpania", f"{ruin_pct:.1f} %",
+                     "Hodnota portfólia klesla na nulu", "down" if ruin_pct > 0 else "neutral")
 
         k5, k6, k7, k8 = st.columns(4)
         with k5:
-            kpi_card("Priemer simulácií", f"{s_port['mean']:,.2f} {base_sym}",
-                     "Aritmetický priemer koncových hodnôt", tone_for_sign(s_port["mean"] - capital))
+            kpi_card("Pravdepodobnosť konečnej straty", f"{loss_pct:.1f} %",
+                     f"Koncová hodnota pod {capital:,.0f} {base_sym}", "down" if loss_pct > 50 else "neutral")
         with k6:
-            kpi_card("Pravdepodobnosť zdvojnásobenia", f"{s_port['double']:.1f} %",
-                     f"Koncová hodnota aspoň {2 * capital:,.0f} {base_sym}", "neutral")
+            kpi_card("Priemer koncových hodnôt", f"{finals_port.mean():,.2f} {base_sym}",
+                     "Aritmetický priemer všetkých simulácií", "neutral")
         with k7:
-            kpi_card("Priemer najhorších 5 %", f"{s_port['cvar']:,.2f} {base_sym}",
-                     "Priemerná hodnota v najhoršom repe", "down")
+            kpi_card("Výbery spolu", f"{total_withdrawn:,.2f} {base_sym}",
+                     "Súčet naplánovaných výberov", "neutral")
         with k8:
-            kpi_card("Ročný ekvivalent mediánu", fmt_pct_signed(s_port["ann"]),
-                     f"Zložený ročný výnos pri {mc_days} dňoch", tone_for_sign(s_port["ann"]))
+            tail = finals_port[finals_port <= p05]
+            kpi_card("Priemer najhorších 5 %", f"{(tail.mean() if tail.size else p05):,.2f} {base_sym}",
+                     "Priemerná hodnota v najhoršom repe", "down")
 
         fig_h = px.histogram(x=finals_port, nbins=60, title=f"Rozdelenie koncových hodnôt · {mc_sims:,} simulácií")
         fig_h.update_traces(marker_color=ACCENT, opacity=0.85)
         fig_h.add_vline(x=capital, line_dash="dash", line_color=GOLD, annotation_text="Vstup")
         fig_h.update_layout(xaxis_title=f"Koncová hodnota ({base})", yaxis_title="Počet simulácií", showlegend=False)
         st.plotly_chart(make_plotly_dark(fig_h, 380), use_container_width=True)
-        chart_note("Každý stĺpec ukazuje, koľko simulácií skončilo v danom pásme hodnoty. Zlatá čiara je vstupný kapitál. Stĺpce vľavo od nej sú straty.")
+        chart_note("Každý stĺpec ukazuje, koľko simulácií skončilo v danom pásme hodnoty. Zlatá čiara je vstupný kapitál. Stĺpce pod ňou sú straty voči vstupu.")
 
-        st.markdown("#### Cesty hodnoty v čase")
-        band_sims = min(mc_sims, BAND_SIMS_MAX)
-        band_paths = simulate_paths(historical, mc_days, band_sims, gen, capital)
+        st.markdown("#### Cesty hodnoty v čase s výbermi")
+        band_sims = min(mc_sims, 500)
+        paths = sim_paths_wd(historical, mc_days, band_sims, gen, capital, sched)
         x_days = np.arange(1, mc_days + 1)
-        low_band = np.percentile(band_paths, 5, axis=1)
-        high_band = np.percentile(band_paths, 95, axis=1)
-        median_path = np.median(band_paths, axis=1)
+        low_band = np.percentile(paths, 5, axis=1)
+        high_band = np.percentile(paths, 95, axis=1)
+        median_path = np.median(paths, axis=1)
 
         fig = go.Figure()
         fig.add_trace(go.Scatter(x=x_days, y=high_band, mode="lines", line=dict(width=0),
@@ -2238,22 +2297,19 @@ with tab_mc:
         fig.add_trace(go.Scatter(x=x_days, y=low_band, mode="lines", line=dict(width=0), fill="tonexty",
                                  fillcolor="rgba(140,168,255,.18)", name="Pásmo 5.–95. percentil"))
         for j in range(min(mc_plot_paths, band_sims)):
-            fig.add_trace(go.Scatter(x=x_days, y=band_paths[:, j], mode="lines",
+            fig.add_trace(go.Scatter(x=x_days, y=paths[:, j], mode="lines",
                                      line=dict(color="rgba(84,225,193,.14)", width=1),
                                      showlegend=False, hoverinfo="skip"))
         fig.add_trace(go.Scatter(x=x_days, y=median_path, mode="lines",
                                  line=dict(color=ACCENT, width=3), name="Portfólio · medián"))
-        if sp500_ticker and len(sp500_historical) >= 20:
-            sp_paths = simulate_paths(sp500_historical, mc_days, band_sims, gen, capital)
-            fig.add_trace(go.Scatter(x=x_days, y=np.median(sp_paths, axis=1), mode="lines",
-                                     line=dict(color=GOLD, width=3, dash="dash"),
-                                     name=f"S&P 500 · medián ({sp500_ticker})"))
+        for day in sorted(sched):
+            fig.add_vline(x=day, line_dash="dot", line_color=RED, opacity=0.5)
         fig.update_layout(title=f"Cesty hodnoty · {band_sims:,} ciest na pásmo · {mc_days} obchodných dní",
                           xaxis_title="Obchodný deň", yaxis_title=f"Modelová hodnota ({base})")
         st.plotly_chart(make_plotly_dark(fig, 480), use_container_width=True)
-        chart_note(f"Pásmo a medián sú počítané z {band_sims:,} ciest, koncové hodnoty a tabuľky z {mc_sims:,} simulácií. Zobrazených ciest je {min(mc_plot_paths, band_sims)}.")
+        chart_note("Červené bodkované čiary označujú dni výberov. Pásmo a medián sú z menšieho počtu ciest, tabuľky a histogram z celého počtu simulácií.")
 
-        st.markdown("#### Tituly oproti S&P 500")
+        st.markdown("#### Tituly oproti S&P 500 s rovnakým plánom výberov")
         compare_mc_tickers = st.multiselect(
             "Tituly na porovnanie",
             options=valid_tickers,
@@ -2262,7 +2318,7 @@ with tab_mc:
             help="Predvolene prvých 6 titulov. Každý titul má najviac 5 000 simulácií, aby výpočet ostal rýchly.",
         )
 
-        ticker_sims = min(mc_sims, TICKER_SIMS_MAX)
+        ticker_sims = min(mc_sims, 5000)
         series_list: list[tuple[str, np.ndarray]] = []
         if len(sp500_historical) >= 20:
             series_list.append(("S&P 500", sp500_historical))
@@ -2274,39 +2330,38 @@ with tab_mc:
             if len(r) >= 20:
                 series_list.append((t, r))
 
-        med_col = f"Medián ({base})"
+        med_col = f"Medián koncovej ({base})"
         p05_col = f"5. % ({base})"
         p95_col = f"95. % ({base})"
         rows_tbl = []
         for name, sample in series_list:
-            s = summarize(simulate_finals(sample, mc_days, ticker_sims, gen, capital), mc_days, capital)
+            f_t, r_t = sim_wd(sample, mc_days, ticker_sims, gen, capital, sched)
             rows_tbl.append({
                 "Ticker": name,
-                med_col: s["p50"],
-                p05_col: s["p05"],
-                p95_col: s["p95"],
-                "Medián ročne (%)": s["ann"],
-                "Pravdep. straty (%)": s["loss"],
+                med_col: float(np.percentile(f_t, 50)),
+                p05_col: float(np.percentile(f_t, 5)),
+                p95_col: float(np.percentile(f_t, 95)),
+                "Pravdep. vyčerpania (%)": float(np.mean(r_t) * 100),
+                "Pravdep. straty (%)": float(np.mean(f_t < capital) * 100),
             })
 
         if rows_tbl:
-            tbl = pd.DataFrame(rows_tbl).sort_values("Medián ročne (%)", ascending=False, na_position="last")
+            tbl = pd.DataFrame(rows_tbl).sort_values("Pravdep. vyčerpania (%)", ascending=True, na_position="last")
             st.dataframe(tbl.style.format({
                 med_col: "{:,.2f}", p05_col: "{:,.2f}", p95_col: "{:,.2f}",
-                "Medián ročne (%)": "{:+.2f}%", "Pravdep. straty (%)": "{:.1f}%",
+                "Pravdep. vyčerpania (%)": "{:.1f}%", "Pravdep. straty (%)": "{:.1f}%",
             }, na_rep="—"), use_container_width=True, hide_index=True)
             st.download_button("⬇ Stiahnuť tabuľku do CSV", data=tbl.to_csv(index=False).encode("utf-8-sig"),
                                file_name="oliver_leso_monte_carlo_tituly.csv", mime="text/csv")
 
-            bar = px.bar(tbl, x="Ticker", y="Pravdep. straty (%)", title="Pravdepodobnosť straty podľa titulu")
+            bar = px.bar(tbl, x="Ticker", y="Pravdep. vyčerpania (%)", title="Pravdepodobnosť vyčerpania podľa titulu")
             bar.update_traces(marker_color=RED)
             st.plotly_chart(make_plotly_dark(bar, 320), use_container_width=True)
-            chart_note(f"Každý titul má {ticker_sims:,} simulácií. Stĺpec ukazuje, ako často by sa pri zvolenom horizonte kapitál nevrátil na vstupnú hodnotu.")
+            chart_note(f"Každý titul má {ticker_sims:,} simulácií s rovnakým plánom výberov. Stĺpec ukazuje, ako často by sa portfólio pri danom výbere vyčerpalo.")
         else:
             st.info("Vyber aspoň jeden titul s dostatkom dát.")
 
-        info_box("<b>Ako interpretovať:</b> Medián je prostredná hodnota scenárov, nie predpoveď. S&P 500 slúži ako porovnávací benchmark. Každý titul sa simuluje samostatne, takže korelácie medzi nimi sa nezachovávajú. Model nezachytáva zmenu trhového režimu, budúce nečakané udalosti, poplatky, dane ani menové konverzie.", kind="warning")
-
+        info_box("<b>Ako interpretovať:</b> Medián je prostredná hodnota scenárov, nie predpoveď. Výbery sú pevné a plánované, skutočný život môže vyzerať inak. Každý titul sa simuluje samostatne, takže korelácie medzi nimi sa nezachovávajú. Model nezachytáva zmenu trhového režimu, poplatky, dane ani menové konverzie.", kind="warning")
 # -----------------------------------------------------------------------------
 # TAB: Sezónnosť
 # -----------------------------------------------------------------------------
